@@ -65,9 +65,9 @@ Los programas de **Estación** y **YPF RUTA** serán concurrentes, ya que ambos 
 
 * **Estación**: Escuchará conexiones de clientes y estaciones en distintos hilos. Para los clientes creará tareas que representen los surtidores, con un límite configurable según la estación. Contará también con un hilo dedicado a la recepción de solicitudes de pago de parte de los surtidores y el envío de las mismas al líder regional. Por otra parte, por cada mensaje entrante de otra estacion, se creará un hilo que ejecute las tareas necesarias en base al mensaje recibido. En caso de ser líder de la región, contará con un hilo adicional que periódicamente enviará las ventas acumuladas a YPF RUTA.
 
-* **YPF RUTA**: Escuchará conexiones de estaciones y empresas en distintos hilos. Para cada conexión entrante, se creará un hilo que maneje las solicitudes recibidas y envíe las respuestas correspondientes.
+* **YPF RUTA**: Implementa un cluster de 3 nodos para la tolerancia a fallas utilizando un _Bully Algorithm_. Además utiliza el modelo de actores para manejar distintas tareas de escucha de conexiones, persistencia y comunicación entre nodos así como con estaciones y empresas.
 
-<figure>
+<figure> <!-- HAY QUE ACRTUALIZAR ESTE DIAGRAMA O BORRARLO-->
   <img src="./res/hilos.png" alt="Diagrama de threads para YPF RUTA y Estacion">
   <figcaption>Diagrama de planificación de Threads para YPF RUTA y Estación</figcaption>
 </figure>
@@ -124,7 +124,21 @@ Los surtidores se implementarán como tasks de cada estación cuya función es s
 
 ### YPF RUTA como Coordinador
 
-Se decidió que **YPF RUTA** actúe como un coordinador que no pasa tokens para autorizar el acceso de una **Estación** a la sección crítica. En su lugar, las estaciones encolan pedidos para acceder a la seccion critica, e **YPF RUTA** se encarga de procesar los pedidos de forma segura. Se tomo este camino ya que seria redundante pasar un token a la estacion para que este mismo le responda a **YPF RUTA** con los datos necesarios a guardar, aumentando asi la cantidad de mensajes en la red.
+Para el servidor central de YPF RUTA tuvimos en cuenta la posible caída del sistema e implementamos un pseudo-cluster de tres nodos que mantienen una conexión constante entre todos para poder detectar cuando algún servidor se cae. En caso de detectar la caída del nodo líder se designa un nuevo líder mediante el _Bully Algorithm_. 
+
+Para asegurar el estado actualizado del líder, cada venta aprobada es broadcasteada desde el nodo líder hacia los otros dos nodos de YPF RUTA. 
+
+YPF RUTA cuenta con un gestor de empresas que carga en memoria la información de todas las empresas que participan del sistema para poder realizar validaciones y consultas en tiempo real. Dado las limitaciones del trabajo se decidió implementarlo de esta forma, usando archivos json para la persistencia. Sin embargo, un punto a mejorar sería la implementación de una base de datos que pueda ser consultada y modificada por cada nodo de YPF RUTA.
+
+Las estaciones líderes sólo pueden comunicarse con el nodo líder de YPF RUTA, por lo tanto los otros nodos no abren ningún puerto para la escucha de conexiones a menos que se conviertan en líderes. Es por esto que para que la estación líder pueda enviar las ventas a validar debe probar conectarse a todas las direcciones conocidas de los servidores de YPF RUTA. Se implementó de esta manera para evitar tener que mantener actualizadas a las estaciones constantemente de los posibles cambios de líderes en los servidores de YPF RUTA.
+
+Para el procesamiento de ventas se destinó una tarea específica dentro del servidor líder de YPF RUTA que lee solicitudes de parte de las estaciones líderes de forma secuencial en orden FIFO. Es decir, contamos con una cola de solicitudes de validación, cada vez que una estación se conecta envía un conjunto de ventas a validar que son encoladas en dicha estructura para posteriormente ser procesadas en orden de llegada. De esta forma una única tarea procesa continuamente las solicitudes para evitar posibles condiciones de carrera o bloqueos al momento de actualizar la información de las ventas para cada empresa/tarjeta.
+
+FLUJOS INTERESANTES:
+- conexion inicial entre nodos ypf
+- caida del lider ypf
+- conexion de una estacion 
+
 
 ### Ubicaciones de las estaciones
 
@@ -262,31 +276,65 @@ TCP hacia la estación.
 Actúa como servidor central del sistema. Administra la comunicación entre estaciones y empresas, y mantiene el registro global de ventas y límites de tarjetas.
 
 **Estado Interno**
-
 ```rust
-YPFRuta {
-    limites_generales: HashMap<idEmpresa, Monto>,
-    limites_por_tarjetas: HashMap<idTarjeta, Monto>,
-    repositorio_ventas: RepositorioVentas,
+pub struct YpfRuta {
+    pub(crate) id: usize,
+    puerto: usize,
+
+    pub(crate) lider: Option<usize>,
+    pub(crate) ypf_peers: HashMap<usize, Addr<YpfPeer>>,
+    peer_addrs: HashMap<usize, SocketAddr>,
+    pub(crate) en_eleccion: bool,
+    pub(crate) respuestas_recibidas: usize,
+
+    pub(crate) gestor_addr: Addr<Gestor>,
+    pub(crate) ventas_por_confirmar: VecDeque<(Addr<Estacion>, Solicitud)>,
+    pub(crate) logger: Sender<Vec<u8>>,
 }
 ```
 
 **Mensajes que Recibe**
+* `conexion_entrante`: Recibe una conexión TCP entrante de otro nodo YPF. Si el peer ya existe, le envía el nuevo socket para reemplazar la conexión anterior. Si no existe, crea un nuevo actor YpfPeer con el socket recibido.
 
-* `gastos_empresa`: recibe la solicitud de gastos de una empresa y responde con la lista de gastos asociados a sus vehículos.
-* `configurar_limite`: recibe la solicitud de configuración de límite para una tarjeta específica y actualiza el estado interno. Envía confirmación a la empresa.
-* `configurar_limite_general`: recibe la solicitud de configuración de límite general para una empresa y actualiza el estado interno. Envía confirmación a la empresa.
-* `validar_ventas`: por cada venta recibida valida si puede ser aprobado según los límites establecidos y actualiza el repositorio de ventas. Además, envía el resultado de las validaciones a la estación correspondiente sólo para el caso de ventas online.
+* `eleccion`: Recibe un mensaje `eleccion` de otro nodo durante el algoritmo Bully. Si el ID del emisor es menor que el propio, responde con OK e inicia su propia elección (si no está ya en una). Si el ID es mayor o igual, ignora el mensaje.
+
+* `eleccion_ok`: Recibe una respuesta OK de un nodo con ID mayor durante una elección. Incrementa el contador de respuestas y cancela su candidatura como líder, esperando que el nodo con mayor ID se declare líder.
+
+* `eleccion_timeout`: Se activa después de un timeout de 2 segundos tras iniciar una elección. Si no recibió respuestas OK, se declara líder. Si recibió respuestas, simplemente sale del estado de elección y espera el anuncio del nuevo líder.
+
+* `iniciar_eleccion`: Inicia el proceso de elección Bully enviando mensajes `eleccion` a todos los nodos con ID mayor. Si no hay nodos con ID mayor, se declara líder inmediatamente. Marca el estado como "en_eleccion" y programa un timeout de 2 segundos.
+
+* `nuevo_lider`: Recibe el anuncio de un nuevo líder. Actualiza su estado interno con el nuevo líder, cancela cualquier elección en curso, y si el nuevo líder es el mismo nodo, comienza a escuchar conexiones de estaciones.
+
+* `peer_desconectado`: Notifica que un peer se ha desconectado. Remueve el peer del mapa de conexiones. Si el peer desconectado era el líder actual, pone el líder en None e inicia una nueva elección.
+
+* `socket_listo`: Notifica que el socket de un peer está completamente configurado y listo para usar. Si el nodo actual es el líder, envía un mensaje NuevoLider al peer para informarle quién es el líder actual.
+
+* `validar_ventas`: Recibe solicitudes de validación de ventas desde una estación líder. Agrega las ventas junto con la dirección de la estación emisora a la cola `ventas_por_confirmar` para ser procesadas secuencialmente por la tarea de procesamiento de ventas.
+
+* `venta_registrada`: Recibe una venta ya aprobada desde otro nodo líder de YPF (replicación). Reenvía la venta al Gestor para que la registre localmente, manteniendo así la consistencia entre los nodos del cluster.
+
 
 **Mensajes que Envía**
 
-* `gastos_empresa_respuesta` -> Empresa
-* `confirmacion_limite` -> Empresa
-* `confirmacion_limite_general`-> Empresa
-* `transacciones_por_estacion` -> Estación
+<!-- MENSAJES INTERNOS (a sí mismo) -->
+* `conexion_entrante` -> `YpfRuta`
+* `iniciar_eleccion` -> `YpfRuta` 
+* `eleccion_timeout` -> `YpfRuta`
 
-**Protocolo de Transporte** \
-TCP contra estaciones y empresas.
+<!-- MENSAJES A PEERS (otros nodos YPF) -->
+* `eleccion` -> `YpfPeer`
+* `eleccion_ok` -> `YpfPeer`
+* `nuevo_lider` -> `YpfPeer`
+* `guardar_socket` -> `YpfPeer`
+* `venta_registrada` -> `YpfPeer`
+
+<!-- MENSAJES A ESTACIONES -->
+* `resultado_ventas` -> `Estacion`
+
+<!-- MENSAJES A GESTOR -->
+* `validar_venta` -> `Gestor`
+* `registrar_venta` -> `Gestor`
 
 ---
 
@@ -468,46 +516,123 @@ struct devolver_datos_de_cobro {
 
 ### Mensajes de YPF RUTA
 
-* `gastos_empresa_respuesta`
+* `conexion_entrante` 
 
-YPF Ruta envía este mensaje a una empresa con la lista de gastos asociados a sus vehículos.
+Mensaje interno para procesar una nueva conexión TCP entrante de otro nodo YPF.
 
 ```rust
-struct GastosEmpresaRespuesta {
-    gastos_por_vehiculo: HashMap<i32, List<Venta>>
+struct ConexionEntrante {
+    peer_id: usize,
+    socket: TcpStream,
 }
 ```
 
-* `confirmacion_limite`
+* `iniciar_eleccion`
 
-YPF Ruta envía este mensaje a una empresa con el resultado de la actualización del límite para un vehículo en particular.
+Mensaje interno que dispara el inicio del proceso de elección Bully. No tiene payload.
 
 ```rust
-struct ConfirmacionLimite {
-    id_vehiculo: i32
-    exito: bool
+struct IniciarEleccion;
+```
+
+* `eleccion_timeout`
+
+Mensaje interno enviado después de 2 segundos para evaluar si declararse líder. No tiene payload.
+
+```rust
+struct EleccionTimeout;
+```
+
+* `eleccion`
+
+Mensaje ELECTION del algoritmo Bully enviado a peers con ID mayor. Se serializa como `b'3' + '+' + id + '\n'`.
+
+```rust
+struct Eleccion(usize); // ID del nodo que inicia la elección
+```
+
+* `eleccion_ok`
+
+Respuesta OK enviada a un nodo con ID menor durante una elección. Se serializa como `b'6' + '+' + id + '\n'`.
+
+```rust
+struct EleccionOk(usize); // ID del nodo que responde
+```
+
+* `nuevo_lider`
+
+Mensaje COORDINATOR que anuncia el nuevo líder del cluster. Se serializa como `b'4' + '+' + id + '\n'`.
+
+```rust
+struct NuevoLider {
+    id: usize, // ID del nuevo líder
 }
 ```
 
-* `confirmacion_limite_general`
+* `guardar_socket`
 
-YPF Ruta envía este mensaje a una empresa con el resultado de la actualización del límite general.
+Mensaje para actualizar el socket de un peer existente con una nueva conexión.
 
 ```rust
-struct ConfirmacionLimiteGeneral {
-    exito: bool
+struct GuardarSocket(TcpStream);
+```
+
+* `venta_registrada`
+
+Mensaje de replicación que contiene una venta aprobada para sincronizar entre nodos. Se serializa como `b'5' + JSON(Venta) + '\n'`.
+
+```rust
+struct VentaRegistrada {
+    venta: Venta,
 }
 ```
 
-* `transacciones_por_estacion`
+* `resultado_ventas`
 
-YPF Ruta envía este mensaje a una estación lider como respuesta a confirmar transacciones, conteniendo el estado actualizado de las ventas.
+Respuesta enviada a la estación con los resultados de validación de sus ventas.
 
 ```rust
-struct TransaccionesPorEstacion {
-    transacciones: List<Venta>
+struct ResultadoVentas {
+    ventas: HashMap<usize, HashMap<usize, Vec<(usize, bool)>>>,
 }
 ```
+
+* `validar_venta`
+
+Solicitud al Gestor para validar una venta individual contra los límites de empresa y tarjeta.
+
+```rust
+struct ValidarVenta(Venta);
+```
+
+* `registrar_venta`
+
+Comando al Gestor para registrar localmente una venta replicada desde otro nodo YPF.
+
+```rust
+struct RegistrarVenta(Venta);
+```
+
+* `socket_listo`
+
+Notificación interna que indica que el socket de un peer está configurado y listo para comunicación.
+
+```rust
+struct SocketListo {
+    peer_id: usize,
+}
+```
+
+* `peer_desconectado`
+
+Notificación interna sobre la desconexión de un peer del cluster.
+
+```rust
+struct PeerDesconectado {
+    id: usize,
+}
+```
+
 
 ### Mensajes de Empresa
 
