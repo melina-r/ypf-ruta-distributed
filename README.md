@@ -134,10 +134,11 @@ Las estaciones líderes sólo pueden comunicarse con el nodo líder de YPF RUTA,
 
 Para el procesamiento de ventas se destinó una tarea específica dentro del servidor líder de YPF RUTA que lee solicitudes de parte de las estaciones líderes de forma secuencial en orden FIFO. Es decir, contamos con una cola de solicitudes de validación, cada vez que una estación se conecta envía un conjunto de ventas a validar que son encoladas en dicha estructura para posteriormente ser procesadas en orden de llegada. De esta forma una única tarea procesa continuamente las solicitudes para evitar posibles condiciones de carrera o bloqueos al momento de actualizar la información de las ventas para cada empresa/tarjeta.
 
-FLUJOS INTERESANTES:
-- conexion inicial entre nodos ypf
-- caida del lider ypf
-- conexion de una estacion 
+
+<figure>
+  <img src="./res/conexion_ypfs.svg" alt="Conexión inicial entre los nodos de ypf.">
+  <figcaption>Conexión inicial entre un nodo líder de YPF y otro nodo del sistema.</figcaption>
+</figure>
 
 
 ### Ubicaciones de las estaciones
